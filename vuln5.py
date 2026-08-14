@@ -370,6 +370,86 @@ class POC:
         self.requests = [POCRequest(r) for r in http_list]
 
 
+# ─── vulpoc 自研紧凑格式(5 要素一等字段) ──────────────────────
+# request(目标/方法/头/体) + payload(独立载荷) + detect(状态码/返回信息/负匹配)
+# + fingerprint(引擎指纹) + verify(二次确认配置)。与 Nuclei 格式并存。
+def parse_vulpoc(raw: dict) -> POC:
+    """把 vulpoc 紧凑格式转换为引擎 POC 对象(复用 Nuclei 解析与执行链路)"""
+    req = raw.get("request", {}) or {}
+    det = raw.get("detect", {}) or {}
+    vfy = raw.get("verify", {}) or {}
+    payload = str(req.get("payload", "") or "")
+
+    # path 应用 payload: {{payload}} 占位替换, 否则追加到 path 末尾
+    paths = _as_path_list(req.get("path", "/")) or ["/"]
+    if payload:
+        def _apply(p):
+            return p.replace("{{payload}}", payload) if "{{payload}}" in p else p + payload
+        paths = [_apply(p) for p in paths]
+    body = str(req.get("body", "") or "")
+    if payload and "{{payload}}" in body:
+        body = body.replace("{{payload}}", payload)
+
+    # detect → matchers
+    matchers, mode = [], str(det.get("mode", "all")).lower()
+    status = det.get("status")
+    if status:
+        matchers.append({"type": "status",
+                         "status": status if isinstance(status, list) else [status]})
+    for key, mtype, part in (("body_contains", "word", "body"),
+                             ("body_regex", "regex", "body"),
+                             ("header_regex", "regex", "header"),
+                             ("body_not", "word", "body")):
+        vals = det.get(key)
+        if not vals:
+            continue
+        vals = vals if isinstance(vals, list) else [vals]
+        m = {"type": mtype, "part": part,
+             "words": vals if mtype == "word" else None,
+             "regex": vals if mtype == "regex" else None,
+             "condition": "or"}
+        if key == "body_not":
+            m["negative"] = True
+        matchers.append(m)
+    bbin = det.get("body_binary")
+    if bbin:
+        matchers.append({"type": "binary",
+                         "binary": bbin if isinstance(bbin, list) else [bbin]})
+    size = det.get("size")
+    if size:
+        matchers.append({"type": "size",
+                         "size": size if isinstance(size, list) else [size]})
+
+    # fingerprint → 命名提取器(识别数据库/引擎)
+    extractors = []
+    fp = det.get("fingerprint")
+    if fp:
+        for fname, fregs in fp.items():
+            extractors.append({"type": "regex", "name": str(fname),
+                               "regex": fregs if isinstance(fregs, list) else [fregs]})
+
+    info = raw.get("info", {}) or {}
+    info.setdefault("name", raw.get("name", raw.get("id", "unknown")))
+    info.setdefault("severity", raw.get("severity", "info"))
+    http = [{
+        "method": str(req.get("method", "GET")).upper(),
+        "path": paths,
+        "headers": {str(k): str(v) for k, v in (req.get("headers") or {}).items()},
+        "body": body,
+        "timeout": int(req.get("timeout", 10)),
+        "matchers-condition": "and" if mode != "any" else "or",
+        "matchers": matchers,
+        "extractors": extractors,
+    }]
+    raw2 = dict(raw)
+    raw2["info"] = info
+    raw2["http"] = http
+    poc = POC(raw2)
+    poc.vp_payload = payload
+    poc.vp_baseline = str(vfy.get("baseline", "safe_value"))
+    return poc
+
+
 def parse_raw_request(raw: str):
     """解析 Nuclei 原始 HTTP 报文"""
     lines = raw.split("\n")
@@ -561,10 +641,31 @@ def apply_extractors(req: POCRequest, resp: dict, extra_vars: dict):
             extra_vars[ex.name] = vals[0]
 
 
-def _neutralize_step(step: dict) -> dict:
-    """构造无害基线请求: 剔除 body/query 中的攻击特征, 其余保持不变"""
+def _payload_safe(value: str, payload: str, safe: str = "safe_value") -> str:
+    """把 vulpoc 独立 payload 从值中替换为无害基线。
+    优先精确匹配; 含 {{变量}}(randstr 等) 时用字面前缀+后缀做正则剔除
+    (请求运行时变量已渲染, 模板串不再精确出现)。"""
+    if not payload:
+        return value
+    if payload in value:
+        return value.replace(payload, safe)
+    parts = re.split(r"\{\{[^}]*\}\}", payload, maxsplit=1)
+    if len(parts) == 2:
+        pre, post = parts
+        pat = re.escape(pre) + r"[A-Za-z0-9]{0,16}" + re.escape(post)
+        out = re.sub(pat, safe, value)
+        if out != value:
+            return out
+    return value
+
+
+def _neutralize_step(step: dict, payload: str = None, baseline: str = "safe_value") -> dict:
+    """构造无害基线请求: 剔除 body/query 中的攻击特征(优先用 vulpoc 独立 payload),
+    其余保持不变"""
     s = dict(step)
     body = s.get("body", "")
+    if payload:
+        body = _payload_safe(body, payload, baseline)
     for t in _ATTACK_TOKENS:
         body = body.replace(t, "")
     s["body"] = body
@@ -572,11 +673,13 @@ def _neutralize_step(step: dict) -> dict:
     if parsed.query:
         q, changed = [], False
         for k, v in parse_qsl(parsed.query, keep_blank_values=True):
-            if any(t.lower() in v.lower() for t in _ATTACK_TOKENS):
+            nv = _payload_safe(v, payload, baseline) if payload else v
+            if any(t.lower() in nv.lower() for t in _ATTACK_TOKENS):
                 q.append((k, "test"))
                 changed = True
             else:
-                q.append((k, v))
+                q.append((k, nv))
+                changed = changed or nv != v
         if changed:
             s["path"] = urlunparse(parsed._replace(query=urlencode(q)))
     return s
@@ -600,14 +703,43 @@ class RateLimiter:
             time.sleep(wait)
 
 
+# ─── 实时请求/响应日志 ───────────────────────────────────────
+LIVE_BODY_LIMIT = 400   # 实时日志 body 预览长度; 0 = 完整显示(--full-live)
+
+def _print_live(step: dict, resp: dict):
+    """每个实际 HTTP 请求实时输出: 方法 URL → 状态码 | body 预览/完整"""
+    code = resp.get("status_code", 0)
+    if code == 0:
+        cs = RED("网络失败")
+    elif code == 200:
+        cs = GREEN(str(code))
+    elif 300 <= code < 400:
+        cs = CYAN(str(code))
+    else:
+        cs = RED(str(code))
+    url = step.get("path", "")
+    if len(url) > 140:
+        url = url[:140] + "..."
+    body = resp.get("body", "") or ""
+    if not body.strip():
+        prev = "(空响应)"
+    elif LIVE_BODY_LIMIT and len(body) > LIVE_BODY_LIMIT:
+        prev = " ".join(body.split())[:LIVE_BODY_LIMIT] + f" ...[共{len(body)}字符]"
+    else:
+        prev = " ".join(body.split())
+    print(f"  [实时] {step.get('method', 'GET')} {url} → {cs} | {prev}", flush=True)
+
+
 # 全局限速器(扫描前由 main 设置)
 RATE = RateLimiter(DEFAULT_INTERVAL)
 
 
-def _poc_run_chain(target_url: str, poc: POC, neutralize_step: dict = None):
+def _poc_run_chain(target_url: str, poc: POC, neutralize_step: dict = None,
+                   neutralize_payload: str = None, neutralize_baseline: str = "safe_value"):
     """执行整个 POC 请求链(多请求 + 提取器回传 + payloads 变体 + 全局限速).
 
     neutralize_step 指定攻击匹配步(path/body 相同即命中替换), 用无害基线替换做归因差分.
+    neutralize_payload 为 vulpoc 独立 payload, neutralize_baseline 为其无害替换值.
     返回 (matched_req, matched_step, matched_resp, sent_count):
       命中 → (req, step, resp, 实际发出请求数)
       网络断裂 → (None, None, resp(status=0), sent_count)
@@ -625,7 +757,7 @@ def _poc_run_chain(target_url: str, poc: POC, neutralize_step: dict = None):
             if neutralize_step is not None and \
                     step.get("_raw_path") == neutralize_step.get("_raw_path") and \
                     step.get("_raw_body", "") == neutralize_step.get("_raw_body", ""):
-                step = _neutralize_step(step)
+                step = _neutralize_step(step, neutralize_payload, neutralize_baseline)
             if extra:
                 step["path"] = expand_vars(target_url, step["path"], extra)
                 step["body"] = expand_vars(target_url, step.get("body", ""), extra)
@@ -633,6 +765,7 @@ def _poc_run_chain(target_url: str, poc: POC, neutralize_step: dict = None):
             sent += 1
             resp = http_request(step["method"], step["path"], step["headers"],
                                 step.get("body", ""), timeout=min(step.get("timeout", 10), 6))
+            _print_live(step, resp)   # 实时请求/响应日志(状态码 + body 预览)
             if resp["status_code"] == 0:
                 return (None, None, resp, sent)    # 网络断裂, 整链无法确认
             apply_extractors(req, resp, extra)
@@ -649,15 +782,19 @@ def _confirm_poc_hit(target_url: str, poc: POC, hit, verbose=False) -> bool:
     """命中二次确认(0误报核心):
     ① 整链重放仍命中 → 排除瞬时抖动
     ② 匹配步剔除攻击特征的无害基线仍命中 → 页面固有内容 → 误报
+    vulpoc 格式优先用独立 payload 做基线剔除(payload 感知, 优于启发式 _ATTACK_TOKENS)
     """
     req, step, resp = hit
     r2 = _poc_run_chain(target_url, poc)
     if not r2[0]:
         return False
-    neutral = _neutralize_step(step)
+    payload = getattr(poc, "vp_payload", None)
+    baseline = getattr(poc, "vp_baseline", "safe_value")
+    neutral = _neutralize_step(step, payload, baseline)
     if neutral["body"] == step.get("body", "") and neutral["path"] == step["path"]:
         return True      # 请求不含可剔除的攻击特征(纯探测/强特征类), 一致性通过即确认
-    r3 = _poc_run_chain(target_url, poc, neutralize_step=step)
+    r3 = _poc_run_chain(target_url, poc, neutralize_step=step,
+                        neutralize_payload=payload, neutralize_baseline=baseline)
     if r3[0]:
         return False     # 无害基线也命中 → 页面固有内容 → 误报
     return True
@@ -738,6 +875,40 @@ def run_poc(target_url: str, poc: POC, base_resp: dict = None, verbose=False):
 
 
 # ─── 模板加载(快速索引 + 危害排序 + 过滤) ────────────────────
+def _fast_index_py(fp: str):
+    """Python 脚本 POC: exec 提取模块级 POC 字典, 返回 (id, name, sev, has_http, self_contained).
+    注: 模板被本工具视为可信资源, exec 由用户本地文件触发(挖洞工具自身设计)"""
+    try:
+        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+            code = f.read(262144)
+        ns = {}
+        exec(compile(code, fp, "exec"), ns)
+        raw = ns.get("POC") or {}
+    except Exception:
+        return "", "", "info", False, False
+    if not isinstance(raw, dict):
+        return "", "", "info", False, False
+    pid = str(raw.get("id", ""))
+    info = raw.get("info") or {}
+    name = info.get("name") or raw.get("name") or pid
+    sev = str(info.get("severity", "info")).lower()
+    has_http = bool(raw.get("http") or raw.get("requests"))
+    sc = bool(raw.get("self-contained"))
+    return pid, name, sev, has_http, sc
+
+
+def _load_poc_py(fp: str) -> dict:
+    """执行 Python 脚本 POC, 返回模块级 POC 字典"""
+    with open(fp, "r", encoding="utf-8", errors="replace") as f:
+        code = f.read()
+    ns = {"__file__": fp}
+    exec(compile(code, fp, "exec"), ns)
+    raw = ns.get("POC")
+    if not isinstance(raw, dict):
+        raise ValueError("POC 未定义或非字典")
+    return raw
+
+
 def _fast_index(fp: str):
     """快速读取模板 info 段(id/name/severity)与协议键, 正则免全量解析"""
     sev, pid, name = "info", "", ""
@@ -755,8 +926,8 @@ def _fast_index(fp: str):
     m = re.search(r'(?im)^\s*name\s*:\s*["\']?(.+?)\s*["\']?\s*$', head, re.M)
     if m:
         name = m.group(1).strip()
-    # http / requests 两种协议键都接受(兼容旧式 Nuclei 模板)
-    has_http = bool(re.search(r'(?im)^\s*(http|requests)\s*:\s*(\[|!?t|$)', head))
+    # http / requests / request 三种协议键都接受(Nuclei + vulpoc 紧凑格式)
+    has_http = bool(re.search(r'(?im)^\s*(http|requests?)\s*:\s*(\[|!?t|$)', head))
     self_contained = bool(re.search(r'(?im)^\s*self-contained\s*:\s*true\b', head))
     return pid, name, sev, has_http, self_contained
 
@@ -773,11 +944,14 @@ def load_pocs(poc_dir: str, max_pocs: int = None, severity_filter: list = None) 
     for dp, dn, fn in os.walk(root):
         dn[:] = [d for d in dn if not d.startswith(".")]
         for name in sorted(fn):
-            if name.endswith((".yaml", ".yml")):
+            if name.endswith((".yaml", ".yml", ".py")):
                 files.append(os.path.join(dp, name))
     idx, n_sc = [], 0
     for n, fp in enumerate(files, 1):
-        pid, name, sev, has_http, self_contained = _fast_index(fp)
+        if fp.endswith(".py"):
+            pid, name, sev, has_http, self_contained = _fast_index_py(fp)
+        else:
+            pid, name, sev, has_http, self_contained = _fast_index(fp)
         if self_contained:
             n_sc += 1
             continue            # self-contained 硬编码第三方 URL, 越权范围, 剔除
@@ -799,12 +973,21 @@ def load_pocs(poc_dir: str, max_pocs: int = None, severity_filter: list = None) 
     pocs, errors = [], 0
     for i, e in enumerate(idx, 1):
         try:
-            with open(e["path"], "r", encoding="utf-8", errors="replace") as f:
-                raw = _yaml.safe_load(f)
-            if not (raw and isinstance(raw, dict) and (raw.get("http") or raw.get("requests"))):
+            if e["path"].endswith(".py"):
+                raw = _load_poc_py(e["path"])
+            else:
+                with open(e["path"], "r", encoding="utf-8", errors="replace") as f:
+                    raw = _yaml.safe_load(f)
+            if not (raw and isinstance(raw, dict)):
                 errors += 1
                 continue
-            pocs.append(POC(raw))
+            if raw.get("http") or raw.get("requests"):
+                pocs.append(POC(raw))
+            elif raw.get("request") and raw.get("detect"):
+                pocs.append(parse_vulpoc(raw))
+            else:
+                errors += 1
+                continue
         except Exception:
             errors += 1
         if len(idx) >= 50 and i % 50 == 0:
@@ -822,6 +1005,12 @@ def _sev_color(sev_zh, text):
 
 def _print_finding(f: dict):
     sev_zh = _SEV_ZH.get(f["severity"], f["severity"])
+    status = f.get("status_text", "")
+    banner_color = BOLD_RED if f["severity"] in ("critical", "high") else RED
+    line = "=" * 40
+    print(f"\n{banner_color(line)}")
+    print(f"{banner_color('发现漏洞！！ ' + f['name'] + '  [' + status + ']')}")
+    print(f"{banner_color(line)}")
     print(f"\n{_sev_color(sev_zh, '[漏洞命中] ' + f['name'] + f' [' + sev_zh + ']')}")
     print(f"   → {f['url']} ({f['status_text']})")
     print(f"   [返回数据]")
@@ -971,8 +1160,12 @@ def main():
     parser.add_argument("--max-pocs", type=int, default=0, help="仅加载前N个模板(0=全部)")
     parser.add_argument("--severity", default="", help="按危害过滤: critical,high,medium,low")
     parser.add_argument("-v", "--verbose", action="store_true", help="详细过程输出")
+    parser.add_argument("--full-live", action="store_true", help="实时日志完整显示响应body(默认截取400字符)")
     opts = parser.parse_args()
     verbose = opts.verbose
+    global LIVE_BODY_LIMIT
+    if opts.full_live:
+        LIVE_BODY_LIMIT = 0
     interval = opts.delay
     workers = opts.workers if opts.workers > 0 else DEFAULT_WORKERS
     poc_dir = opts.pocs_dir

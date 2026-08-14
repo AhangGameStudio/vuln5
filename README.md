@@ -31,6 +31,10 @@
 pip install requests pyyaml
 ```
 
+> **无需手动安装**：`vuln5.bat` 启动时会自动检查 Python 与依赖，缺失则一键自动安装
+> （全局失败自动降级 `--user` 安装），然后进入循环扫描模式。仅当不用 bat 直接
+> `python vuln5.py` 时才需要手动执行上面的 pip 命令。
+
 ---
 
 ## 三、快速开始（循环模式）
@@ -205,7 +209,44 @@ http:
 
 ---
 
-## 十、免责声明
+## 十、Python 脚本 POC 格式（自研，替代 YAML）
+
+从 v5.1 起 POC 采用 **Python 脚本**（`.py`）作为一等格式，与 YAML 并存（引擎自动识别 `.yaml/.yml/.py`）。
+
+### 格式：模块级 `POC` 字典
+
+```python
+# -*- coding: utf-8 -*-
+# POC: 命令注入(echo 回显随机标记)  [severity: critical]
+POC = {'id': 'cmdi-echo-marker',
+       'info': {'name': '命令注入(echo 回显随机标记)', 'severity': 'critical'},
+       'http': [{'method': 'GET',
+                 'path': ['{{TargetURL}}?{{param}}=;echo vuln4marker{{randstr_6}}'],
+                 'matchers-condition': 'and',
+                 'matchers': [{'type': 'regex',
+                               'part': 'body',
+                               'regex': ['vuln4marker[a-z0-9]{6}']}]}]}
+```
+
+- `vuln5.py` 加载器对 `.py` 文件执行 `exec` 提取模块级 `POC` 字典，**语义与 YAML 完全一致**（含 raw 报文、payloads 笛卡尔积、extractors、dsl）；
+- 变量 `{{BaseURL}}/{{TargetURL}}/{{param}}/{{randstr_6}}` 等在运行时统一渲染，规则同上表；
+- 由于是 Python，可自由添加逻辑、注释、f-string 生成 payload（引擎只读 `POC` 字典）。
+
+### 批量转换：pocs2（YAML 源）→ pocs（Python 脚本）
+
+```bash
+python poc2py.py                # 全量: 149 个 YAML → .py(1:1 精确镜像)
+python poc2py.py --max 50       # 仅前 50 个调试
+```
+
+转换规则：
+- `self-contained: true`（硬编码第三方 URL）与无 `http/requests` 协议键的文件自动跳过；
+- 结构 1:1 镜像为 Python 字典，所有字段（info/method/path/headers/body/raw/matchers/extractors/payloads）原样保留；
+- 输出到 `pocs\`，每个 `.py` 文件头带来源与等级注释。
+
+---
+
+## 十一、免责声明
 
 本工具仅用于**已获授权**的渗透测试、漏洞复现与安全教育。未经授权对他人系统进行扫描、探测、攻击均属违法行为，一切后果由使用者自行承担。PoC 仅供授权验证使用。
 

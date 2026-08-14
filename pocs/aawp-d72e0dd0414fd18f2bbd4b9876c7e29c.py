@@ -1,0 +1,46 @@
+# -*- coding: utf-8 -*-
+# POC: Amazon Affiliate <= 3.17 - Reflected Cross-Site Scripting  [severity: medium]
+# 源文件: aawp-d72e0dd0414fd18f2bbd4b9876c7e29c.yaml  (由 poc2py.py 从 YAML 精确转换, 1:1 镜像)
+# Python 脚本 POC: vuln5.py 加载器 exec 后提取模块级 POC 字典, 语义与 YAML 完全一致
+# 5 要素: info(名称/等级) / http[].method|path(目标) / payloads(载荷) /
+#          http[].matchers(状态码/返回信息) / extractors(指纹提取)
+POC = {'id': 'aawp-d72e0dd0414fd18f2bbd4b9876c7e29c',
+ 'info': {'name': 'Amazon Affiliate <= 3.17 - Reflected Cross-Site Scripting',
+          'author': 'topscoder',
+          'severity': 'medium',
+          'description': 'The Amazon Affiliate plugin for WordPress is vulnerable to Reflected '
+                         'Cross-Site Scripting via the ‘tab’ parameter in versions up to, and '
+                         'including, 3.17 due to insufficient input sanitization and output '
+                         'escaping. This makes it possible for unauthenticated attackers to inject '
+                         'arbitrary web scripts in pages that execute if they can successfully '
+                         'trick a user into performing an action such as clicking on a link.',
+          'reference': ['https://wpscan.com/vulnerability/ac8c01c5-3f4e-4023-996a-65c2cdd15327',
+                        'https://www.exploit-db.com/exploits/50643',
+                        'https://getaawp.com/changelog/',
+                        'https://ithemes.com/blog/wordpress-vulnerability-report-january-2022-part-2'],
+          'classification': {'cvss-metrics': 'CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N',
+                             'cvss-score': 6.1,
+                             'cve-id': None},
+          'metadata': {'fofa-query': 'wp-content/plugins/aawp/',
+                       'google-query': 'inurl:"/wp-content/plugins/aawp/"',
+                       'shodan-query': 'vuln:'},
+          'tags': 'cve,wordpress,wp-plugin,aawp,medium'},
+ 'http': [{'method': 'GET',
+           'redirects': True,
+           'max-redirects': 3,
+           'path': ['{{BaseURL}}/wp-content/plugins/aawp/readme.txt'],
+           'extractors': [{'type': 'regex',
+                           'name': 'version',
+                           'part': 'body',
+                           'group': 1,
+                           'internal': True,
+                           'regex': ['(?mi)Stable tag: ([0-9.]+)']},
+                          {'type': 'regex',
+                           'name': 'version',
+                           'part': 'body',
+                           'group': 1,
+                           'regex': ['(?mi)Stable tag: ([0-9.]+)']}],
+           'matchers-condition': 'and',
+           'matchers': [{'type': 'status', 'status': [200]},
+                        {'type': 'word', 'words': ['aawp'], 'part': 'body'},
+                        {'type': 'dsl', 'dsl': ["compare_versions(version, '<= 3.17')"]}]}]}
