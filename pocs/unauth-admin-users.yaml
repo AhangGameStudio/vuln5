@@ -1,0 +1,22 @@
+id: unauth-admin-users
+
+info:
+  name: 未授权访问-管理员用户接口
+  author: vuln4
+  severity: high
+  tags: unauth
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/admin/api/users"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        words:
+          - "superadmin"
+          - "username"

@@ -1,0 +1,18 @@
+id: ssti-jinja-product
+
+info:
+  name: 服务端模板注入(Jinja 大数乘积求值)
+  author: vuln4
+  severity: high
+  tags: ssti
+
+http:
+  - method: GET
+    path:
+      - "{{TargetURL}}?{{param}}={{99999*99999}}"
+    matchers-condition: and
+    matchers:
+      - type: word
+        part: body
+        words:
+          - "9999800001"

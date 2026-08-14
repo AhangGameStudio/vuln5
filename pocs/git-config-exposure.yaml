@@ -1,0 +1,19 @@
+id: git-config-exposure
+
+info:
+  name: Git仓库配置泄露(.git/config)
+  author: vuln4
+  severity: high
+  tags: exposure,git
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.git/config"
+    matchers-condition: and
+    matchers:
+      - type: word
+        part: body
+        words:
+          - "[core]"
+          - "repositoryformatversion"
