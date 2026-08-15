@@ -11,11 +11,13 @@ vuln5 — 专项漏洞 PoC 扫描工具(基于 poc.md 三段式构造原理)
      - YAML 数字 header 强制转字符串; raw 相对路径拼接目标主机
      - http://{{BaseURL}} 双 scheme 修正; 模板请求超时封顶 6s
      - 范围守卫: 只允许请求目标主机, 拒绝越权第三方
-  4. 零误报铁律(复用 vuln4 沉淀):
+  4. 零误报铁律(复用 vuln4 沉淀 + v5.1 加固):
      ① OAST(interactsh_*) 匹配器未接 OAST 一律不命中
      ② 通用错误页内容不作证据(纯 status 匹配器例外)
-     ③ 命中二次确认: 整链重发一致 + 剔除攻击特征的无害基线不命中
-     ④ 探测基线也命中 → 页面固有内容 → 误报剔除
+     ③ URL 编码反射剔除: 特征仅出现在编码回显(如 ASP.NET
+        <form action="?id=%3becho+marker">) → 参数反射非执行 → 误报
+     ④ 命中二次确认: 整链重发一致 + 剔除攻击特征的无害基线不命中
+     ⑤ 探测基线也命中 → 页面固有内容 → 误报剔除
   5. 命中输出: 红色标注漏洞名称 + 附上返回数据(body 预览) + 危害数据
   6. 扫描完成后: 终端输出复现指引, 并生成
      E:/AI-Tools/vuln5/out/专项指引报告.txt
@@ -61,7 +63,7 @@ for _s in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-VERSION = "v5.0-poc-engine-20260814"
+VERSION = "v5.1-url-echo-fix-20260815"
 TIMEOUT = 10
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
@@ -83,9 +85,19 @@ POC_TARGET_HOST = ""            # 范围守卫: 模板请求只允许访问该�
 
 # 攻击特征 token(用于无害基线归因差分)
 _ATTACK_TOKENS = ("|wget", "|curl", "|nc ", "|id", "|whoami", ";id", ";whoami",
+                  ";echo", "|echo", ";cat", "|cat", ";ls", "|ls", ";dir", "|dir",
+                  ";ping", "|ping", ";sleep", ";print", ";printf", ";python", ";perl",
+                  ";php", ";bash", "|bash", "/bin/sh", "/bin/bash", "cmd.exe", "powershell",
                   "`id`", "$(id)", "${jndi", "<script", "<svg", "<img", "onerror",
                   "alert(", "../../", "..%2f", "{{", "' or ", '" or ', "1=1",
-                  "sleep(", "benchmark(", "union select", "select ")
+                  "sleep(", "benchmark(", "union select", "select ",
+                  # v5.1 加固: 命令注入分隔符变体(&&/||/&/编码)与常见命令
+                  "&&echo", "||echo", "&echo", "&&id", "||id", "&id",
+                  ";wget", ";curl", ";type", "|type", ";more", "|more", ";hostname",
+                  "|hostname", ";env", "|env", ";uname", "|uname", ";pwd", "|pwd",
+                  ";ver", ";findstr", ";nslookup", "|nslookup", ";dig", "|dig",
+                  ";ps", "|ps", "certutil", "sh -c", "cmd /c", "${IFS}",
+                  "%3becho", "%7cecho", "%26echo", "%3bid", "%7cid", "%0a", "%0d%0a")
 
 # ─── 终端颜色(命中用红色标注) ────────────────────────────────
 if os.name == "nt":
@@ -778,6 +790,66 @@ def _poc_run_chain(target_url: str, poc: POC, neutralize_step: dict = None,
     return (matched[0], matched[1], matched[2], sent)
 
 
+# ─── URL 编码反射检测(误报防线⑤) ──────────────────────────
+# 场景: ASP.NET/JSP 等站点把请求 query 整体 URL 编码后回显到
+# <form action="...?id=%3becho+vuln4markerXXXX"> 或 <a href> 属性中。
+# 此时攻击 payload 的"特殊字符"被编码(; → %3b, 空格 → +), 特征词仍以明文出现,
+# 若仅凭特征词命中 → 误报(参数反射, 并非命令/表达式被执行)。
+_ENC_CTX_BEFORE = re.compile(r"(?:%[0-9a-f]{2}|\+)\s*$", re.I)
+_ENC_CTX_AFTER = re.compile(r"^\s*(?:%[0-9a-f]{2}|&(?:amp;)?)", re.I)
+
+
+def _is_url_encoded_reflection(req, step: dict, resp: dict) -> bool:
+    """命中特征若仅出现在 URL 编码回显上下文(如 form action 属性), 判定为参数反射误报。
+    判定逻辑: matcher 特征词/正则需在 body 中找到"明文上下文"出现(未紧邻 %XX/+ 编码)，
+    若全部出现均被编码包围 → 只可能是服务器回显了请求参数 → 误报。
+    返回 True=误报应剔除; False=保留。"""
+    body = (resp or {}).get("body", "") or ""
+    if not body:
+        return False
+    # 只处理 word/regex 且作用于 body 的匹配器
+    words, regs = [], []
+    for m in req.matchers:
+        if m.negate or m.part not in ("body", ""):
+            continue
+        if m.type == "word" and m.words:
+            words.extend(w for w in m.words if w)
+        elif m.type == "regex" and m.regex:
+            regs.extend(r for r in m.regex if r)
+    if not words and not regs:
+        return False
+
+    def _plain_at(idx: int, ln: int) -> bool:
+        """特征在 body[idx:idx+ln] 处是否属于明文上下文(非 URL 编码包围)"""
+        before = body[max(0, idx - 12):idx]
+        after = body[idx + ln:idx + ln + 12]
+        if _ENC_CTX_BEFORE.search(before):
+            return False
+        if _ENC_CTX_AFTER.match(after):
+            return False
+        return True
+
+    for w in words:
+        wl = w.lower()
+        pos = 0
+        while True:
+            i = body.lower().find(wl, pos)
+            if i < 0:
+                break
+            if _plain_at(i, len(w)):
+                return False      # 存在明文上下文命中 → 非纯编码反射
+            pos = i + len(w)
+    for r in regs:
+        try:
+            for m in re.finditer(r, body, re.IGNORECASE):
+                if _plain_at(m.start(), m.end() - m.start()):
+                    return False  # 明文上下文命中 → 保留
+        except Exception:
+            continue
+    # 特征全部只出现在编码包围中 → 参数反射误报
+    return True
+
+
 def _confirm_poc_hit(target_url: str, poc: POC, hit, verbose=False) -> bool:
     """命中二次确认(0误报核心):
     ① 整链重放仍命中 → 排除瞬时抖动
@@ -857,6 +929,10 @@ def run_poc(target_url: str, poc: POC, base_resp: dict = None, verbose=False):
     # ② 页面固有内容: 探测基线(正常响应)也命中匹配器 → 与攻击无关 → 误报
     if base_resp and evaluate_matchers(req, base_resp):
         return findings, "base_fp"
+    # ②.5 URL 编码反射: 特征仅出现在 URL 编码回显(如 <form action="?id=%3b...">)
+    #      → 参数反射, 并非漏洞执行结果 → 误报
+    if _is_url_encoded_reflection(req, step, resp):
+        return findings, "url_echo"
     # ③ 命中二次确认: 整链重放一致性 + 无害基线归因
     if not _confirm_poc_hit(target_url, poc, (req, step, resp), verbose):
         return findings, "fp"
@@ -1027,7 +1103,7 @@ def scan_pocs(target_url: str, pocs: list, workers: int, base_resp: dict = None,
               verbose=False) -> list:
     print(f"  [POC模板] 扫描 {len(pocs)} 个模板  并发 {workers}  间隔 {RATE.interval:.0f}s")
     stats = {"hit": 0, "miss": 0, "oast": 0, "net_fail": 0, "scope": 0,
-             "err_page": 0, "base_fp": 0, "fp": 0}
+             "err_page": 0, "base_fp": 0, "url_echo": 0, "fp": 0}
     findings, done, last_beat = [], 0, time.time()
     def work(poc):
         return run_poc(target_url, poc, base_resp, verbose)
@@ -1049,11 +1125,13 @@ def scan_pocs(target_url: str, pocs: list, workers: int, base_resp: dict = None,
                     last_beat = time.time()
     except KeyboardInterrupt:
         print("\n  [POC模板] 用户中断")
-    executed = stats["hit"] + stats["miss"] + stats["oast"] + stats["fp"] + stats["base_fp"]
+    executed = (stats["hit"] + stats["miss"] + stats["oast"] + stats["fp"]
+                + stats["base_fp"] + stats["url_echo"])
     print(f"  [POC模板] 扫描完成: 执行 {executed}  命中 {stats['hit']}  未命中 {stats['miss']}"
           f"  OAST跳过 {stats['oast']}", flush=True)
     print(f"  [POC模板] 剔除: 网络失败 {stats['net_fail']}  范围越权 {stats['scope']}"
-          f"  错误页 {stats['err_page']}  误报(基线命中{stats['base_fp']}/复现失败{stats['fp']})", flush=True)
+          f"  错误页 {stats['err_page']}  参数反射 {stats['url_echo']}"
+          f"  误报(基线命中{stats['base_fp']}/复现失败{stats['fp']})", flush=True)
     return findings
 
 
